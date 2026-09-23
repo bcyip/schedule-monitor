@@ -707,7 +707,15 @@ async function runPoll(lookbackHoursOverride) {
 
   let events, countMismatch, expectedCount, actualCount;
   try {
-    ({ events, countMismatch, expectedCount, actualCount } = await fetchFullSchedule());
+    // Pass 'since' as the from override - without this, fetchFullSchedule
+    // defaults from=now, meaning the poll NEVER re-fetches a game whose
+    // start time has already passed. A status transition like
+    // scheduled->completed only happens AFTER a game's start time passes,
+    // so without this override such games fall outside the query range
+    // entirely and their status change is never seen, regardless of the
+    // updated/created timestamp filter below (which never gets a chance
+    // to run on them in the first place).
+    ({ events, countMismatch, expectedCount, actualCount } = await fetchFullSchedule(since.toISOString()));
   } catch (err) {
     console.error('[poll] Failed to fetch schedule:', err.message);
     await recordPollFailure(err.message);
