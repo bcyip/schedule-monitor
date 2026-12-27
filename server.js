@@ -271,7 +271,7 @@ const VENUES_QUERY = `
 const SUBVENUES_QUERY = `
   query Subvenues($orgId: Int!, $venueId: Int!, $page: Int!, $perPage: Int!) {
     subvenues(organizationId: $orgId, venueId: $venueId, page: $page, perPage: $perPage) {
-      results { name venueId id updated }
+      results { name venueId id updated address { googlePlaceId } }
       pageInformation { count page pages }
     }
   }`;
@@ -474,6 +474,14 @@ function extractVenueInfo(venue) {
     name: venue.name || null,
     address: fullAddress,
     subvenueCount: venue.subvenueCount ?? null,
+    address1: addr.address1 || null,
+    address2: addr.address2 || null,
+    city: addr.city || null,
+    state: addr.state || null,
+    postalCode: addr.postalCode || null,
+    googlePlaceId: addr.googlePlaceId || null,
+    latitude: addr.latitude ?? null,
+    longitude: addr.longitude ?? null,
     url: venue.url || null,
     mapUrl,
     updatedAt,
@@ -994,6 +1002,7 @@ const server = http.createServer(async (req, res) => {
         id: s.id,
         name: s.name,
         venueId: s.venueId,
+        googlePlaceId: (s.address && s.address.googlePlaceId) || null,
         updatedAt: s.updated || null,
         isNew: isWithinLast24h(s.updated),
       }));

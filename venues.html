@@ -40,8 +40,10 @@
       <div style="display:flex; gap:10px; align-items:center;">
         <input type="text" id="searchBox" placeholder="Search by venue name..." oninput="filterVenues()" />
         <button onclick="downloadCombinedCsv()" style="padding:8px 14px; font-size:13px;">Download CSV</button>
+        <button id="allBtn" onclick="downloadAllSubvenuesCsv()" style="padding:8px 14px; font-size:13px;">Download all venues + subvenues</button>
       </div>
     </div>
+    <div id="allProgress" class="muted" style="margin-top:8px;"></div>
     <p class="muted" style="margin-top:8px;">Click a venue below to load its subvenues (fields).</p>
     <div id="venuesBox"><p class="muted">Loading venues...</p></div>
   </div>
@@ -229,6 +231,54 @@
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  }
+
+  // One flat file: a row per subvenue (a venue with none gets one row). Every venue that has subvenues is
+  // looked up here, three at a time, so nobody has to open them one by one. The last column compares each
+  // subvenue's Google place with its venue's, to show which ones need an address of their own.
+  async function downloadAllSubvenuesCsv() {
+    const btn = document.getElementById('allBtn'); const prog = document.getElementById('allProgress');
+    const venues = [...currentFilteredVenues].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    const withSubs = venues.filter(v => Number(v.subvenueCount) > 0);
+    if (!venues.length) return;
+    btn.disabled = true; const subs = new Map(); const failed = []; let done = 0; const queue = [...withSubs];
+    const worker = async () => {
+      while (queue.length) {
+        const v = queue.shift();
+        try {
+          const res = await fetch('/api/subvenues?venueId=' + encodeURIComponent(v.venueId));
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Unknown error');
+          if (data.countMismatch) throw new Error('count mismatch: expected ' + data.expectedCount + ', got ' + data.actualCount);
+          subs.set(v.venueId, data.subvenues || []);
+        } catch (e) { failed.push(v.name + ': ' + e.message); }
+        prog.textContent = 'Reading subvenues... ' + (++done) + ' of ' + withSubs.length;
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    const head = ['Venue UUID', 'Venue', 'Address 1', 'Address 2', 'City', 'State', 'Zip', 'Venue Google place ID', 'Latitude', 'Longitude', 'Map Link', '# Subvenues', 'Venue updated (UTC)',
+      'Subvenue UUID', 'Subvenue (field)', 'Subvenue Google place ID', 'Subvenue updated (UTC)', 'Address check'];
+    const lines = [head.join(',')]; let n = 0;
+    for (const v of venues) {
+      const base = [v.venueId, v.name, v.address1, v.address2, v.city, v.state, v.postalCode, v.googlePlaceId, v.latitude, v.longitude, v.mapUrl, v.subvenueCount, formatUTC(v.updatedAt)];
+      const list = subs.get(v.venueId) || [];
+      if (!list.length) {
+        const note = Number(v.subvenueCount) > 0 ? 'Subvenues could not be read - try again' : '';
+        lines.push([...base, '', '', '', '', note].map(csvEscape).join(',')); continue;
+      }
+      for (const s of list) {
+        n++;
+        const check = s.googlePlaceId && v.googlePlaceId ? (s.googlePlaceId === v.googlePlaceId ? 'Same place as venue' : 'Different place')
+          : s.googlePlaceId ? 'Has a place, venue has none' : 'No address of its own';
+        lines.push([...base, s.id, s.name, s.googlePlaceId, formatUTC(s.updatedAt), check].map(csvEscape).join(','));
+      }
+    }
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'venues-and-subvenues.csv';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(a.href);
+    prog.innerHTML = venues.length + ' venues and ' + n + ' subvenues downloaded.' + (failed.length
+      ? ' <span style="color:#C0392B;">' + failed.length + ' venue(s) could not be read (marked in the file): ' + escapeHtml(failed.slice(0, 5).join('; ')) + (failed.length > 5 ? '...' : '') + '</span>' : '');
+    btn.disabled = false;
   }
 
   function escapeHtml(str) {
