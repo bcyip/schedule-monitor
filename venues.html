@@ -40,11 +40,11 @@
       <div style="display:flex; gap:10px; align-items:center;">
         <input type="text" id="searchBox" placeholder="Search by venue name..." oninput="filterVenues()" />
         <button onclick="downloadCombinedCsv()" style="padding:8px 14px; font-size:13px;">Download CSV</button>
-        <button id="allBtn" onclick="downloadAllSubvenuesCsv()" style="padding:8px 14px; font-size:13px;">Download all venues + subvenues</button>
-        <button id="stopBtn" onclick="stopAll = true;" style="padding:8px 14px; font-size:13px; display:none; background:#C0392B;">Stop and download what's read so far</button>
+        <button id="allBtn" onclick="startExport()" style="padding:8px 14px; font-size:13px;">Start full export (venues + subvenues)</button>
+        <button id="stopBtn" onclick="stopExport()" style="padding:8px 14px; font-size:13px; display:none; background:#C0392B;">Stop export</button>
       </div>
     </div>
-    <div id="allProgress" class="muted" style="margin-top:8px;"></div>
+    <div id="exportBox" class="muted" style="margin-top:8px;"></div>
     <p class="muted" style="margin-top:8px;">Click a venue below to load its subvenues (fields).</p>
     <div id="venuesBox"><p class="muted">Loading venues...</p></div>
   </div>
@@ -234,75 +234,51 @@
     URL.revokeObjectURL(url);
   }
 
-  // One flat file: a row per subvenue (a venue with none gets one row). Every venue that has subvenues is
-  // looked up here, one at a time (about a second each), so nobody has to open them one by one. The last column compares each
-  // subvenue's Google place with its venue's, to show which ones need an address of their own.
-  let stopAll = false;
-  async function downloadAllSubvenuesCsv() {
-    const btn = document.getElementById('allBtn'); const prog = document.getElementById('allProgress');
-    const venues = [...currentFilteredVenues].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-    const withSubs = venues.filter(v => Number(v.subvenueCount) > 0);
-    if (!venues.length) return;
-    btn.disabled = true; stopAll = false; document.getElementById('stopBtn').style.display = '';
-    const subs = new Map(); let failed = []; let done = 0; const t0 = Date.now();
-    // One venue at a time with a short pause (the monitor's own polling shares SportsEngine's rate limit, and has hit it before).
-    // Anything that fails gets one more try after a longer pause, so a brief rate-limit window does not leave holes in the file.
-    const sleepMs = (ms) => new Promise(r => setTimeout(r, ms));
-    const readOne = async (v) => {
-      const res = await fetch('/api/subvenues?venueId=' + encodeURIComponent(v.venueId));
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Unknown error');
-      if (data.countMismatch) throw new Error('count mismatch: expected ' + data.expectedCount + ', got ' + data.actualCount);
-      subs.set(v.venueId, data.subvenues || []);
-    };
-    for (const v of withSubs) {
-      if (stopAll) break;
-      try { await readOne(v); } catch (e) { failed.push({ v, msg: e.message }); }
-      done++;
-      const left = Math.round(((Date.now() - t0) / done) * (withSubs.length - done) / 60000);
-      prog.textContent = 'Reading subvenues... ' + done + ' of ' + withSubs.length + ' (about ' + left + ' min left, keep this tab open)' + (failed.length ? ' - ' + failed.length + ' to retry' : '');
-      await sleepMs(1000);
-    }
-    if (failed.length && !stopAll) {
-      prog.textContent = failed.length + ' venue(s) failed, pausing 30 seconds before trying them again...';
-      await sleepMs(30000);
-      const again = failed; failed = [];
-      for (const { v } of again) {
-        try { await readOne(v); } catch (e) { failed.push({ v, msg: e.message }); }
-        await sleepMs(1000);
-      }
-    }
-    failed = failed.map(f => f.v.name + ': ' + f.msg);
-    const head = ['Venue UUID', 'Venue', 'Address 1', 'Address 2', 'City', 'State', 'Zip', 'Venue Google place ID', 'Latitude', 'Longitude', 'Map Link', '# Subvenues', 'Venue updated (UTC)',
-      'Subvenue UUID', 'Subvenue (field)', 'Subvenue Google place ID', 'Subvenue updated (UTC)', 'Address check'];
-    const lines = [head.join(',')]; let n = 0;
-    for (const v of venues) {
-      const base = [v.venueId, v.name, v.address1, v.address2, v.city, v.state, v.postalCode, v.googlePlaceId, v.latitude, v.longitude, v.mapUrl, v.subvenueCount, formatUTC(v.updatedAt)];
-      const list = subs.get(v.venueId) || [];
-      if (!list.length) {
-        const note = Number(v.subvenueCount) > 0 ? (stopAll ? 'Not read (stopped early)' : 'Subvenues could not be read - try again') : '';
-        lines.push([...base, '', '', '', '', note].map(csvEscape).join(',')); continue;
-      }
-      for (const s of list) {
-        n++;
-        const check = s.googlePlaceId && v.googlePlaceId ? (s.googlePlaceId === v.googlePlaceId ? 'Same place as venue' : 'Different place')
-          : s.googlePlaceId ? 'Has a place, venue has none' : 'No address of its own';
-        lines.push([...base, s.id, s.name, s.googlePlaceId, formatUTC(s.updatedAt), check].map(csvEscape).join(','));
-      }
-    }
-    const blob = new Blob(['\uFEFF' + lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'venues-and-subvenues.csv';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(a.href);
-    prog.innerHTML = venues.length + ' venues and ' + n + ' subvenues downloaded.' + (failed.length
-      ? ' <span style="color:#C0392B;">' + failed.length + ' venue(s) could not be read (marked in the file): ' + escapeHtml(failed.slice(0, 5).join('; ')) + (failed.length > 5 ? '...' : '') + '</span>' : '');
-    btn.disabled = false; document.getElementById('stopBtn').style.display = 'none';
+  // Background export: the server reads every venue's subvenues slowly (to stay under SportsEngine's rate limit),
+  // so this page only starts it, shows progress, and offers the file when it is ready. The tab can be closed meanwhile.
+  let exportTimer = null;
+  const fmtLocal = (iso) => iso ? new Date(iso).toLocaleString() : '';
+  async function exportCall(path, method) {
+    const res = await fetch(path, { method: method || 'GET' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok && res.status !== 409) throw new Error(data.error || 'Request failed');
+    return data;
   }
+  function renderExport(st) {
+    const box = document.getElementById('exportBox'); const start = document.getElementById('allBtn'); const stop = document.getElementById('stopBtn');
+    start.disabled = st.status === 'running'; stop.style.display = st.status === 'running' ? '' : 'none';
+    let html = '';
+    if (st.status === 'running') {
+      const left = st.done > 2 && st.total ? Math.round(((Date.now() - new Date(st.startedAt)) / st.done) * (st.total - st.done) / 60000) : null;
+      html = st.total == null ? 'Export running: reading the venue list...'
+        : 'Export running: ' + st.done + ' of ' + st.total + ' venues read' + (left != null ? ' (about ' + left + ' min left)' : '') +
+          (st.phase === 'retrying' ? '. Retrying the ones that failed.' : '') + (st.failedCount ? ' ' + st.failedCount + ' failed so far.' : '') + ' You can close this page; come back later to download.';
+    } else if (st.status === 'done' || st.status === 'stopped') {
+      html = '<b>' + (st.status === 'done' ? 'Export finished' : 'Export stopped early') + ' at ' + escapeHtml(fmtLocal(st.finishedAt)) + '</b>: ' + st.venueCount + ' venues, ' + st.subvenueCount + ' subvenues.' +
+        (st.failedCount ? ' <span style="color:#C0392B;">' + st.failedCount + ' venue(s) not read (marked in the file).</span>' : '') +
+        (st.venueCountMismatch ? ' <span style="color:#C0392B;">Venue list count mismatch: ' + escapeHtml(st.venueCountMismatch) + '.</span>' : '') +
+        ' <a href="/venue-export.csv" style="font-weight:700;">Download CSV</a> <span class="muted">(kept until the server restarts)</span>' +
+        (st.failed && st.failed.length ? '<details><summary class="small">Which ones</summary><ul class="small">' + st.failed.map(f => '<li>' + escapeHtml(f) + '</li>').join('') + '</ul></details>' : '');
+    } else if (st.status === 'error') {
+      html = '<span style="color:#C0392B;">Export failed at ' + escapeHtml(fmtLocal(st.finishedAt)) + ': ' + escapeHtml(st.error || '') + '</span>';
+    }
+    box.innerHTML = html;
+    clearTimeout(exportTimer);
+    if (st.status === 'running') exportTimer = setTimeout(refreshExport, 5000);
+  }
+  async function refreshExport() { try { renderExport(await exportCall('/api/venue-export/status')); } catch (e) { exportTimer = setTimeout(refreshExport, 15000); } }
+  async function startExport() {
+    if (!confirm('Read every venue and its subvenues from SportsEngine? It runs slowly on purpose (about 2 seconds per venue, so 15+ minutes for ~500 venues). You can close the page and download the file later.')) return;
+    try { renderExport(await exportCall('/api/venue-export/start', 'POST')); } catch (e) { document.getElementById('exportBox').textContent = 'Could not start: ' + e.message; }
+  }
+  async function stopExport() { try { renderExport(await exportCall('/api/venue-export/stop', 'POST')); } catch (e) { /* the next status check shows the result */ } }
 
   function escapeHtml(str) {
     return String(str == null ? '' : str).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   }
 
   loadVenues();
+  refreshExport();
 
   // Event delegation: one listener on the container, reads properly
   // HTML-escaped data-* attributes via the DOM rather than interpolating

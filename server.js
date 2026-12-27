@@ -775,6 +775,82 @@ async function runPoll(lookbackHoursOverride) {
 // ---------- Server: query the change log + manual trigger ----------
 
 
+
+// ---------- Background export: every venue with all its subvenues, one flat CSV ----------
+// Started from the Venues page; runs on the server so the tab can be closed. One venue at a time with a long pause
+// between them (about 2 seconds, so ~480 venues take 15+ minutes) to stay well under SportsEngine's rate limit,
+// which the schedule poller shares. The finished CSV is held in memory (gone if the server restarts).
+const EXPORT_PAUSE_MS = parseInt(process.env.VENUE_EXPORT_PAUSE_MS || '2000', 10);
+const EXPORT_RETRY_WAIT_MS = parseInt(process.env.VENUE_EXPORT_RETRY_WAIT_MS || '60000', 10);
+let venueExport = { status: 'idle' }; // idle | running | done | stopped | error
+let venueExportCsv = null;
+
+function venueExportView() {
+  const { stop, ...rest } = venueExport; // eslint-disable-line no-unused-vars
+  return { ...rest, hasFile: Boolean(venueExportCsv) };
+}
+
+function buildVenueExportCsv(venues, subs, notRead) {
+  const head = ['Venue UUID', 'Venue', 'Address 1', 'Address 2', 'City', 'State', 'Zip', 'Venue Google place ID', 'Latitude', 'Longitude', 'Map Link', '# Subvenues', 'Venue updated (UTC)',
+    'Subvenue UUID', 'Subvenue (field)', 'Subvenue Google place ID', 'Subvenue updated (UTC)', 'Address check'];
+  const lines = [head.map(csvEscape).join(',')];
+  for (const v of venues) {
+    const base = [v.venueId, v.name, v.address1, v.address2, v.city, v.state, v.postalCode, v.googlePlaceId, v.latitude, v.longitude, v.mapUrl, v.subvenueCount, v.updatedAt];
+    const list = subs.get(v.venueId) || [];
+    if (!list.length) {
+      const note = Number(v.subvenueCount) > 0 ? (notRead.has(v.venueId) ? notRead.get(v.venueId) : 'Subvenues could not be read - try again') : '';
+      lines.push([...base, '', '', '', '', note].map(csvEscape).join(','));
+      continue;
+    }
+    for (const sv of list) {
+      const check = sv.googlePlaceId && v.googlePlaceId ? (sv.googlePlaceId === v.googlePlaceId ? 'Same place as venue' : 'Different place')
+        : sv.googlePlaceId ? 'Has a place, venue has none' : 'No address of its own';
+      lines.push([...base, sv.id, sv.name, sv.googlePlaceId, sv.updated || '', check].map(csvEscape).join(','));
+    }
+  }
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+async function runVenueExport() {
+  const job = venueExport;
+  try {
+    const { venues: raw, countMismatch, expectedCount, actualCount } = await fetchAllVenues();
+    const venues = raw.map(extractVenueInfo).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    const todo = venues.filter((v) => Number(v.subvenueCount) > 0);
+    Object.assign(job, { total: todo.length, venueCount: venues.length, done: 0, subvenueCount: 0, venueCountMismatch: countMismatch ? `expected ${expectedCount} venues, collected ${actualCount}` : null });
+    const subs = new Map(); const notRead = new Map(); let failed = [];
+    const readOne = async (v) => {
+      const r = await fetchSubvenuesForVenue(v.venueId);
+      if (r.countMismatch) throw new Error(`count mismatch: expected ${r.expectedCount}, got ${r.actualCount}`);
+      subs.set(v.venueId, r.subvenues.map((x) => ({ id: x.id, name: x.name, googlePlaceId: (x.address && x.address.googlePlaceId) || null, updated: x.updated || null })));
+      job.subvenueCount += r.subvenues.length;
+    };
+    for (const v of todo) {
+      if (job.stop) break;
+      try { await readOne(v); } catch (err) { failed.push({ v, msg: err.message }); job.failedCount = failed.length; }
+      job.done++;
+      await sleep(EXPORT_PAUSE_MS);
+    }
+    if (failed.length && !job.stop) {
+      job.phase = 'retrying';
+      await sleep(EXPORT_RETRY_WAIT_MS);
+      const again = failed; failed = [];
+      for (const { v } of again) {
+        if (job.stop) { failed.push({ v, msg: 'stopped before retry' }); continue; }
+        try { await readOne(v); } catch (err) { failed.push({ v, msg: err.message }); }
+        await sleep(EXPORT_PAUSE_MS);
+      }
+    }
+    for (const { v, msg } of failed) notRead.set(v.venueId, 'Subvenues could not be read (' + msg + ')');
+    if (job.stop) for (const v of todo) if (!subs.has(v.venueId) && !notRead.has(v.venueId)) notRead.set(v.venueId, 'Not read (export stopped early)');
+    venueExportCsv = buildVenueExportCsv(venues, subs, notRead);
+    Object.assign(job, { status: job.stop ? 'stopped' : 'done', phase: null, finishedAt: new Date().toISOString(), failedCount: notRead.size,
+      failed: [...notRead.entries()].slice(0, 20).map(([id, m]) => (venues.find((x) => x.venueId === id) || {}).name + ': ' + m) });
+  } catch (err) {
+    Object.assign(job, { status: 'error', phase: null, finishedAt: new Date().toISOString(), error: err.message });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -987,6 +1063,36 @@ const server = http.createServer(async (req, res) => {
       res.end('Error: ' + err.message);
     }
     return;
+  }
+
+  // Background venue + subvenue export (see runVenueExport)
+  if (req.method === 'POST' && url.pathname === '/api/venue-export/start') {
+    if (venueExport.status === 'running') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'An export is already running.' }));
+    }
+    venueExportCsv = null;
+    venueExport = { status: 'running', startedAt: new Date().toISOString(), total: null, done: 0, stop: false };
+    runVenueExport();
+    res.writeHead(202, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(venueExportView()));
+  }
+  if (req.method === 'POST' && url.pathname === '/api/venue-export/stop') {
+    if (venueExport.status === 'running') venueExport.stop = true;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(venueExportView()));
+  }
+  if (req.method === 'GET' && url.pathname === '/api/venue-export/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(venueExportView()));
+  }
+  if (req.method === 'GET' && url.pathname === '/venue-export.csv') {
+    if (!venueExportCsv) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('No finished export. Start one from the Venues page.');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="venues-and-subvenues.csv"' });
+    return res.end(venueExportCsv);
   }
 
   // GET /api/subvenues?venueId=<id> — subvenues (fields) for one specific venue
