@@ -234,28 +234,39 @@
   }
 
   // One flat file: a row per subvenue (a venue with none gets one row). Every venue that has subvenues is
-  // looked up here, three at a time, so nobody has to open them one by one. The last column compares each
+  // looked up here, one at a time, so nobody has to open them one by one. The last column compares each
   // subvenue's Google place with its venue's, to show which ones need an address of their own.
   async function downloadAllSubvenuesCsv() {
     const btn = document.getElementById('allBtn'); const prog = document.getElementById('allProgress');
     const venues = [...currentFilteredVenues].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
     const withSubs = venues.filter(v => Number(v.subvenueCount) > 0);
     if (!venues.length) return;
-    btn.disabled = true; const subs = new Map(); const failed = []; let done = 0; const queue = [...withSubs];
-    const worker = async () => {
-      while (queue.length) {
-        const v = queue.shift();
-        try {
-          const res = await fetch('/api/subvenues?venueId=' + encodeURIComponent(v.venueId));
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Unknown error');
-          if (data.countMismatch) throw new Error('count mismatch: expected ' + data.expectedCount + ', got ' + data.actualCount);
-          subs.set(v.venueId, data.subvenues || []);
-        } catch (e) { failed.push(v.name + ': ' + e.message); }
-        prog.textContent = 'Reading subvenues... ' + (++done) + ' of ' + withSubs.length;
-      }
+    btn.disabled = true; const subs = new Map(); let failed = []; let done = 0;
+    // One venue at a time with a short pause (the monitor's own polling shares SportsEngine's rate limit, and has hit it before).
+    // Anything that fails gets one more try after a longer pause, so a brief rate-limit window does not leave holes in the file.
+    const sleepMs = (ms) => new Promise(r => setTimeout(r, ms));
+    const readOne = async (v) => {
+      const res = await fetch('/api/subvenues?venueId=' + encodeURIComponent(v.venueId));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Unknown error');
+      if (data.countMismatch) throw new Error('count mismatch: expected ' + data.expectedCount + ', got ' + data.actualCount);
+      subs.set(v.venueId, data.subvenues || []);
     };
-    await Promise.all([worker(), worker(), worker()]);
+    for (const v of withSubs) {
+      try { await readOne(v); } catch (e) { failed.push({ v, msg: e.message }); }
+      prog.textContent = 'Reading subvenues... ' + (++done) + ' of ' + withSubs.length + (failed.length ? ' (' + failed.length + ' to retry)' : '');
+      await sleepMs(400);
+    }
+    if (failed.length) {
+      prog.textContent = failed.length + ' venue(s) failed, pausing 30 seconds before trying them again...';
+      await sleepMs(30000);
+      const again = failed; failed = [];
+      for (const { v } of again) {
+        try { await readOne(v); } catch (e) { failed.push({ v, msg: e.message }); }
+        await sleepMs(1000);
+      }
+    }
+    failed = failed.map(f => f.v.name + ': ' + f.msg);
     const head = ['Venue UUID', 'Venue', 'Address 1', 'Address 2', 'City', 'State', 'Zip', 'Venue Google place ID', 'Latitude', 'Longitude', 'Map Link', '# Subvenues', 'Venue updated (UTC)',
       'Subvenue UUID', 'Subvenue (field)', 'Subvenue Google place ID', 'Subvenue updated (UTC)', 'Address check'];
     const lines = [head.join(',')]; let n = 0;
