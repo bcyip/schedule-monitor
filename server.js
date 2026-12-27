@@ -820,7 +820,7 @@ async function runVenueExport() {
     Object.assign(job, { total: todo.length, venueCount: venues.length, done: 0, subvenueCount: 0, venueCountMismatch: countMismatch ? `expected ${expectedCount} venues, collected ${actualCount}` : null });
     const subs = new Map(); const notRead = new Map(); let failed = [];
     const readOne = async (v) => {
-      const r = await fetchSubvenuesForVenue(v.venueId);
+      const r = await fetchSubvenuesForVenue(parseInt(v.venueId, 10)); // SportsEngine's venueId variable is an Int, not text
       if (r.countMismatch) throw new Error(`count mismatch: expected ${r.expectedCount}, got ${r.actualCount}`);
       subs.set(v.venueId, r.subvenues.map((x) => ({ id: x.id, name: x.name, googlePlaceId: (x.address && x.address.googlePlaceId) || null, updated: x.updated || null })));
       job.subvenueCount += r.subvenues.length;
